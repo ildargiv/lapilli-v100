@@ -1,3 +1,4 @@
+#include "basalt/core/load_progress.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
@@ -12,6 +13,7 @@ int model(Context& context) {
     auto& rope_cfg = *context.rope_cfg;
     auto& err = *context.err;
 
+    basalt::core::LoadProgress::planning();
     basalt::core::ModelGeometry g;   // canonical defaults; the model file overrides the MoE shape below
     int64_t K = 10;
     // THE ROPE CONFIG RESOLVES HERE, BEFORE ANY WEIGHT MOVES - the CLI and the model file have both spoken,
@@ -27,6 +29,29 @@ int model(Context& context) {
                 basalt::GgufFile model_gguf(o.native_shards.front());   // the metadata shard
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_count")) g.n_expert = (int64_t) v->u;
                 if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.expert_used_count")) K = (int64_t) v->u;
+                // the geometry follows the model file too: a different Qwen of the same family changes these
+                const auto num = [&](const char* k, int64_t& to) {
+                    if (const basalt::MetaValue* v = model_gguf.get(k)) to = (int64_t) v->u;
+                };
+                num("qwen4exp.block_count", g.n_layers);
+                // the nextn (MTP) blocks are the drafter's, not the main stack's
+                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.nextn_predict_layers")) g.n_layers -= (int64_t) v->u;
+                num("qwen4exp.embedding_length", g.n_embd);
+                num("qwen4exp.attention.head_count", g.n_head);
+                num("qwen4exp.attention.head_count_kv", g.n_head_kv);
+                num("qwen4exp.attention.key_length", g.head_dim);
+                num("qwen4exp.attention.indexer.head_count", g.idx_q_heads);
+                num("qwen4exp.attention.indexer.key_length", g.idx_key_dim);
+                num("qwen4exp.full_attention_interval", g.qsa_interval);
+                num("qwen4exp.ssm.state_size", g.ssm_state_size);
+                num("qwen4exp.ssm.group_count", g.ssm_k_heads);
+                num("qwen4exp.ssm.conv_kernel", g.ssm_d_conv);
+                num("qwen4exp.hyper_connection.count", g.hc);
+                num("qwen4exp.hyper_connection.low_rank", g.hc_lr);
+                num("qwen4exp.expert_feed_forward_length", g.n_ff);
+                if (const basalt::MetaValue* v = model_gguf.get("qwen4exp.ssm.inner_size")) g.ssm_value_dim = (int64_t) v->u;
+                g.ssm_v_heads = g.ssm_state_size > 0 ? g.ssm_value_dim / g.ssm_state_size : g.ssm_v_heads;
+                g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",
@@ -40,16 +65,30 @@ int model(Context& context) {
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
     }
+    basalt::core::LoadPlan reads;
+    std::vector<std::function<bool(std::string&)>> after;
+    basalt::core::Loader loader;
+    {   // its copy streams on the cards whose weights are read before their caches are sized (the main card, a layer
+        // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
+        std::vector<int> devices = {0};
+        if (context.split_devs != nullptr) devices.insert(devices.end(), context.split_devs->begin(), context.split_devs->end());
+        std::sort(devices.begin(), devices.end());
+        devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
+        if (!loader.prepare(devices, err)) return fatal_start_error(err);
+    }
+    context.reads = &reads;
+    context.after = &after;
+    context.loader = &loader;
     basalt::core::NativeEmbed native_embed;
     {
-        if ((o.spec < 2 && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
+        if ((o.spec < 0 && !no_spec) || (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {   // diagnostic: spec 0 allowed
             basalt::log::error("basalt generate", "%s runs its experts in verify windows: it needs --spec T (T >= 2; "
                                  "--serve also takes 0) and --prefill CHUNK", o.model.c_str());
             return 2;
         }
         const basalt::core::ModelGeometry g0;
         const auto embed_t0 = std::chrono::steady_clock::now();
-        if (!native_embed.load(o.native_shards, g0.n_embd, 248320, err)) {
+        if (!native_embed.load(o.native_shards, g.n_embd, 248320, reads, err)) {
             return fatal_start_error(err);
         }
         basalt::core::set_native_embed(&native_embed);

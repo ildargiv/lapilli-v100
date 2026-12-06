@@ -1,9 +1,11 @@
 """Flash-Next (and any architecture without its own entry)."""
 from __future__ import annotations
 
+import dataclasses
+import re
 from pathlib import Path
 
-from . import Arch, register
+from . import Arch, gguf_stem, register
 
 LICENSE_TEXT = (Path(__file__).resolve().parent.parent / "qwen-community-license-1.0.txt").read_text(encoding="utf-8")
 
@@ -41,6 +43,47 @@ class Qwen4Exp(Arch):
     def native(self, name, type_name):
         return self.form_of(name) is None or (name == "blk.1.ple_key.weight" and type_name in NATIVE_PLE_KEY)
 
+    def mtp_layers(self, kv) -> list[int]:
+        """The next-n (MTP) blocks llama.cpp counts in block_count, after the main stack: they go to mtp/*."""
+        n = int(kv.get("qwen4exp.block_count", 0))
+        k = int(kv.get("qwen4exp.nextn_predict_layers", 0))
+        interval = int(kv.get("qwen4exp.full_attention_interval", 0))
+        if k <= 0 or interval <= 0 or n % interval == 0 or (n - k) % interval != 0:
+            return []
+        return list(range(n - k, n))
+
+    def split_source(self, model, kv) -> None:
+        """llama.cpp merges matmuls that read one input into one weight (rows of a, then rows of b): keep them apart."""
+        S = int(kv.get("qwen4exp.ssm.state_size", 0))
+        k_heads = int(kv.get("qwen4exp.ssm.group_count", 0))
+        v_heads = int(kv.get("qwen4exp.ssm.time_step_rank", 0))
+        lowrank = int(kv.get("qwen4exp.hyper_connection.low_rank", 0))
+        hc = int(kv.get("qwen4exp.hyper_connection.count", 0))
+        halves = {"attn_qkv_gate": (("attn_qkv", 2 * k_heads * S + v_heads * S), ("attn_gate", v_heads * S)),
+                  "ssm_beta_alpha": (("ssm_beta", v_heads), ("ssm_alpha", v_heads)),
+                  "hc_attn_down_inject": (("hc_attn_down", lowrank), ("hc_attn_inject", hc)),
+                  "hc_ffn_down_inject": (("hc_ffn_down", lowrank), ("hc_ffn_inject", hc))}
+        from model_sections import ConvertError
+        where = {}
+        for name, (g, t, p) in model.where.items():
+            m = re.fullmatch(r"(blk\.\d+\.)(attn_qkv_gate|ssm_beta_alpha|hc_attn_down_inject|hc_ffn_down_inject)\.weight", name)
+            if m is None:
+                where[name] = (g, t, p)
+                continue
+            rows = t.shape[1] if len(t.shape) == 2 else 0
+            parts = halves[m.group(2)]
+            if rows != sum(r for _, r in parts) or t.expected_bytes() is None or t.expected_bytes() % rows:
+                raise ConvertError(f"{name}: [{', '.join(str(d) for d in t.shape)}] does not hold "
+                                   f"{parts[0][1]} + {parts[1][1]} rows (check the ssm, hyper_connection keys)")
+            row_bytes = t.expected_bytes() // rows
+            at = 0
+            for part, n in parts:
+                where[m.group(1) + part + ".weight"] = (g, dataclasses.replace(
+                    t, name=m.group(1) + part + ".weight", shape=[t.shape[0], n], offset=t.offset + at * row_bytes), p)
+                at += n
+        model.where.clear()
+        model.where.update(where)
+
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
         lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
@@ -49,9 +92,9 @@ class Qwen4Exp(Arch):
         return lic
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        if sections_from:
-            return "Qwen3.8-Flash-Next " + Path(first_gguf).name.split("Next-")[-1].split("-0000")[0]
-        return "Qwen3.8-Flash-Next IQ3_XXS"
+        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
+        # the quant comes from the file name; without a tag the name carries none rather than a guessed one
+        return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
 
 
 register(Qwen4Exp())

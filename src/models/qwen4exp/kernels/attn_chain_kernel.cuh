@@ -9,7 +9,7 @@ static_assert(XT <= 2 * RXT, "the recurrence stages at most two halves");
 // ---- pair
 // the projections' types are per layer: Q8_0 8, Q4_K 12, Q5_K 13, Q6_K 14, IQ3_S 21, IQ4_XS 23 (sb_bytes: a
 // 256-value super-block's bytes; Q8_0 is eight 34-byte blocks)
-constexpr int P_NIN = 2560, P_NQ = 10240, P_NZ = 6144, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
+constexpr int P_NIN = 2048, P_NQ = 8192, P_NZ = 4096, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
 // ---- rec
 constexpr int R_HV = 48, R_HK = 16, R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 122;   // [0, 64 KB): the head's state tile

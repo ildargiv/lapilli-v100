@@ -1,6 +1,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/core/elastic_kv.hpp"
 #include "context.hpp"
 #include "basalt/core/vmm.hpp"
+#include "../cli/kv_batch.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -81,7 +83,7 @@ int sessions(Context& context) {
         }
         void* arena_s = nullptr;
         if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
-            !st.wt.load(pack_files, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
+            !st.wt.load(pack_files, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s, true, context.reads)) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // what that card had free
             cudaMemGetInfo(&free_b, &total_b);
@@ -92,13 +94,13 @@ int sessions(Context& context) {
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
-        if (!st.dense.load(o.native_shards, st.wt, err, true)) {
+        if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
         }
         // this stage's fused hyper-connection reads need its device's copies
-        if (!basalt::core::Verifier::prepare_hc8(st.wt, g, err)) {
+        if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
             return 1;
         }
@@ -171,15 +173,14 @@ int sessions(Context& context) {
     }
 
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
-    // ---- THE ELASTIC KV.  A server on one GPU backs only the first kKvElasticFloor cells of each session's K/V pools at
+    // ---- THE ELASTIC KV.  A server on one GPU backs only the first core::kElasticKvBase cells of each session's K/V pools at
     // start; the rest of their VRAM goes to the expert cache as its tail, and a request that needs more cells takes
     // them back from that tail (kv_fit below), so a short request decodes with the larger cache.  Not with KV
     // streaming (its pools are a fixed set of VRAM pages) nor with --vram-elastic (that resizes the same tail).
     // With --batch a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
-    constexpr int64_t kKvElasticFloor = 32768, kKvElasticFloorBatch = 4096;
-    const int64_t kv_base = o.batch > 0 ? kKvElasticFloorBatch : kKvElasticFloor;
-    // The elastic KV (segments, KvArena) needs the driver's virtual memory management.
+    const int64_t kv_base = o.batch > 0 ? basalt::core::kElasticKvBaseBatch : basalt::core::kElasticKvBase;
+    // (Lapilli) the elastic KV (segments, KvArena) needs the driver's virtual memory management
     const int64_t kv_floor = o.serve && !multi_gpu && o.kv_resident == 0 && !o.vram_elastic && basalt::core::vmm::supported() &&
                              o.max_context > kv_base ? kv_base : 0;
     basalt::core::qsa_set_kv_elastic(kv_floor);
@@ -234,12 +235,17 @@ int sessions(Context& context) {
         const bool last = i + 1 == stages.size();
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
-            (last && !st.head.load(o.native_shards, g.n_embd, wo_s->ne1, err))) {
+            (last && !st.head.load(o.native_shards, g.n_embd, wo_s->ne1, *context.reads, err))) {
             basalt::log::error("basalt generate", "layer split, CUDA%d head: %s%s", st.dev,
                          wo_s == nullptr ? "output.weight is missing" : err.c_str(),
                          wo_s == nullptr ? "" : vram_free_note().c_str());
             return 1;
         }
+        if (last)
+            context.after->push_back([&st](std::string& e) {
+                const basalt::core::OnDevice on(st.dev);
+                return st.head.finish(e);
+            });
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
         basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
@@ -257,7 +263,9 @@ int sessions(Context& context) {
     bool slot0_is_solo = false;      // slot 0 is the solo session (no separate solo state)
     if (o.batch != 0) {
         const int cap = basalt::kernels::kVerifyMaxT;
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 2 ? "it needs 2 or more slots"
+        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as without --batch
+        const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
+                        : o.batch == 1 && !cli::kv_batch_refusal(o.kv, 2).empty() ? "one slot runs batch windows only with --kv int8"
                         : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "--batch %d is off: %s", o.batch, off);
@@ -268,10 +276,12 @@ int sessions(Context& context) {
             o.batch = cap;
         }
     }
-    if (o.batch > 0 && o.batch_groups > 1 && (stages.empty() || o.batch % o.batch_groups != 0)) {
-        basalt::log::warn("basalt generate", "--batch-groups %d needs a layer split and to divide --batch %d; "
-                             "one group", o.batch_groups, o.batch);
-        o.batch_groups = 1;
+    if (o.batch > 0) {
+        const std::string why = cli::kv_batch_refusal(o.kv, o.batch);
+        if (!why.empty()) {
+            basalt::log::error("basalt generate", "%s", why.c_str());
+            return 1;
+        }
     }
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
@@ -318,8 +328,8 @@ int sessions(Context& context) {
                          (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
-        if (fit < 2) {
-            basalt::log::warn("basalt generate", "--batch is off: not two slot sessions fit (a smaller "
+        if (fit < 1) {
+            basalt::log::warn("basalt generate", "--batch is off: no slot session fits (a smaller "
                                  "--max-context, or KV streaming, --kv-resident, makes them smaller)");
             bslot_ss.clear();
             slot_cap.clear();
@@ -339,7 +349,6 @@ int sessions(Context& context) {
                         sb + basalt::core::session_kv_bytes_for(u, u.max_cells));
                 }
             slot_cap.resize((size_t) fit);
-            if (o.batch_groups > 1 && o.batch % o.batch_groups != 0) o.batch_groups = 1;
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
@@ -370,10 +379,42 @@ int sessions(Context& context) {
         if (o.batch > 0) mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
-        static const basalt::core::ModelGeometry draft_geometry{};
+        // the draft layer's geometry comes from the model file: `static` because MtpDrafter keeps a reference
+        static basalt::core::ModelGeometry draft_geometry;
+        static bool draft_filled = false;
+        if (!draft_filled) {
+            draft_filled = true;
+            if (const basalt::core::Json* kvj = model_file.meta().get("gguf_kv")) {
+                using JT = basalt::core::Json::Type;
+                const auto num = [&](const char* k, int64_t& to) {
+                    const basalt::core::Json* v = kvj->get(k);
+                    if (v && v->type == JT::Int && !v->neg) to = (int64_t) v->u64();
+                };
+                num("qwen4exp.block_count", draft_geometry.n_layers);
+                num("qwen4exp.expert_count", draft_geometry.n_expert);
+                num("qwen4exp.embedding_length", draft_geometry.n_embd);
+                num("qwen4exp.expert_feed_forward_length", draft_geometry.n_ff);
+                num("qwen4exp.attention.head_count", draft_geometry.n_head);
+                num("qwen4exp.attention.head_count_kv", draft_geometry.n_head_kv);
+                num("qwen4exp.attention.key_length", draft_geometry.head_dim);
+                num("qwen4exp.attention.indexer.head_count", draft_geometry.idx_q_heads);
+                num("qwen4exp.attention.indexer.key_length", draft_geometry.idx_key_dim);
+                num("qwen4exp.full_attention_interval", draft_geometry.qsa_interval);
+                num("qwen4exp.ssm.state_size", draft_geometry.ssm_state_size);
+                num("qwen4exp.ssm.group_count", draft_geometry.ssm_k_heads);
+                num("qwen4exp.ssm.inner_size", draft_geometry.ssm_value_dim);
+                num("qwen4exp.ssm.conv_kernel", draft_geometry.ssm_d_conv);
+                num("qwen4exp.hyper_connection.count", draft_geometry.hc);
+                num("qwen4exp.hyper_connection.low_rank", draft_geometry.hc_lr);
+                draft_geometry.ssm_v_heads = draft_geometry.ssm_state_size > 0
+                    ? draft_geometry.ssm_value_dim / draft_geometry.ssm_state_size : draft_geometry.ssm_v_heads;
+                draft_geometry.ssm_conv_channels =
+                    2 * draft_geometry.ssm_state_size * draft_geometry.ssm_k_heads + draft_geometry.ssm_value_dim;
+            }
+        }
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
+        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
     }
     basalt::core::qsa_set_kv_elastic(0);   // every later state: whole
@@ -406,17 +447,25 @@ int sessions(Context& context) {
     basalt::core::NativeHead native_head;
     basalt::core::NativeHead mtp_head;   // a layer split: the drafter's copy of the head on CUDA0
     if (multi_gpu && mtp_on) {
-        if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, err)) {
+        if (!mtp_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
+        context.after->push_back([&mtp_head](std::string& e) {
+            const basalt::core::OnDevice on(0);
+            return mtp_head.finish(e);
+        });
     }
     if (!multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
-        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, err)) {
+        if (!native_head.load(o.native_shards, g.n_embd, n_vocab, *context.reads, err)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }
+        context.after->push_back([&native_head](std::string& e) {
+            const basalt::core::OnDevice on(0);
+            return native_head.finish(e);
+        });
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
                      basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),

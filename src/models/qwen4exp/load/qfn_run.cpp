@@ -27,7 +27,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() && o.spec >= 2) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (!o.expert_profile.empty()) {
@@ -88,7 +88,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     bool split_alike = true;
     for (size_t i = 1; i < chosen_cards.size(); ++i)
         split_alike = split_alike && basalt::program::cards_alike(chosen_cards[0], chosen_cards[i]);
-    const int split_cap = o.peer_devices.size() <= 1 ? 2 : split_alike ? (int) o.peer_devices.size() + 1 : 1;
+    int split_cap = 0;
+    auto set_split_cap = [&]() { split_cap = o.peer_devices.size() <= 1 ? 2 : split_alike ? (int) o.peer_devices.size() + 1 : 1; };
+    set_split_cap();
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::set_peer_portable(o.peer_device >= 1 || !o.layer_split.empty());   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Chunks below this take the routed-only path with the peer card computing its experts' rows; from it on
@@ -96,8 +98,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // plus the time to move the experts the primary lacks over its link; with --peer-exclusive that includes the
     // peer-only experts, staged through the host, so streaming loses until later.
     auto set_stream_all_min = [&]() {
-        if (o.serve && o.peer_device >= 1 && !o.no_peer_prefill && peer_streamed_share)
-            basalt::prefill::Prefill::set_stream_all_min(o.peer_exclusive ? 4096 : 2560);
+        basalt::prefill::Prefill::set_stream_all_min(
+            o.serve && o.peer_device >= 1 && !o.no_peer_prefill && peer_streamed_share
+                ? (o.peer_exclusive ? 4096 : 2560) : basalt::prefill::Prefill::kStreamAllMinDefault);
     };
     set_stream_all_min();
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
@@ -225,11 +228,34 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // Where the experts live.  The model keeps every quantized tensor in its GGUF form, so its experts run in verify
     // windows only (--spec) and its dense projections, head and embedding come from the source tensors.
     {
-        const basalt::core::ModelGeometry g0;
+        basalt::core::ModelGeometry g0;
+        if (const basalt::core::Json* kv = model_file.meta().get("gguf_kv")) {
+            using JT = basalt::core::Json::Type;
+            const auto num = [&](const char* k, int64_t& to) {
+                const basalt::core::Json* v = kv->get(k);
+                if (v && v->type == JT::Int && !v->neg) to = (int64_t) v->u64();
+            };
+            num("qwen4exp.block_count", g0.n_layers);
+            num("qwen4exp.expert_count", g0.n_expert);
+            num("qwen4exp.embedding_length", g0.n_embd);
+            num("qwen4exp.expert_feed_forward_length", g0.n_ff);
+        }
+        std::fprintf(stderr, "DBG g0 layers=%lld experts=%lld embd=%lld ff=%lld\n", (long long) g0.n_layers, (long long) g0.n_expert, (long long) g0.n_embd, (long long) g0.n_ff);
+        if (const auto* mv = model_file.meta().get("qwen4exp.expert_feed_forward_length")) g0.n_ff = (int64_t) mv->u;
         std::vector<uint8_t> text;
-        bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err) &&
-                         basalt::kernels::cpu::expert_layout_load_text(std::string(text.begin(), text.end()), g0.n_layers,
-                                                                       g0.n_expert, err, g0.n_embd, g0.n_ff);
+        bool layout_ok = basalt::core::read_range(srcs.experts_layout, text, err);
+        if (layout_ok) {
+            const std::string t(text.begin(), text.end());
+            int64_t lines = 0;
+            for (size_t i = 0; i < t.size();) {
+                size_t j = t.find('\n', i);
+                if (j == std::string::npos) j = t.size();
+                if (j > i && t[i] != '#') ++lines;
+                i = j + 1;
+            }
+            if (lines > 0 && lines != g0.n_layers) g0.n_layers = lines;
+            layout_ok = basalt::kernels::cpu::expert_layout_load_text(t, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff);
+        }
         if (!layout_ok) {
             return fatal_start_error(err);
         }
@@ -239,6 +265,8 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         for (int64_t l = 0; lay.native && l < (int64_t) lay.fmt.size(); ++l) {
             const auto& f = lay.fmt[(size_t) l];
+            // the nextn (MTP) layer runs only with a drafter: without one its formats need not decode
+            if (o.mtp.empty() && l + 1 == (int64_t) lay.fmt.size()) continue;
             if (!basalt::kernels::native_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff, f.up_type)) {
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s%s%s/%s (ggml types %d/%d/%d), which "
@@ -317,6 +345,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.peer_streamed_share = &peer_streamed_share;
     context.split_want = &split_want;
     context.split_cap = &split_cap;
+    context.set_split_cap = set_split_cap;
     context.set_stream_all_min = set_stream_all_min;
     context.split_at = &split_at;
     context.split_devs = &split_devs;

@@ -251,7 +251,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (sh_par) fork(cs);
         for (int t = 0; t < T && !routed; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            if (g.n_expert == 512 && K == 10)
+                native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs);
+            else
+                router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
         }
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::BLOB, grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
@@ -319,6 +322,21 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         if (mixer_q8 && head_pdl) {   // the head follows the read
             psc.reset();
             psc.reset(new PdlScope(true, false));
+        }
+        if (std::getenv("BASALT_MTP_DBG") != nullptr && T == 1) {
+            static int cnt = 0;
+            if (++cnt <= 3) {
+                std::vector<float> h((size_t) N);
+                cudaMemcpyAsync(h.data(), sample_, (size_t) N * 4, cudaMemcpyDeviceToHost, cs);
+                cudaStreamSynchronize(cs);
+                int nan = 0, inf = 0; float mn = 1e30f, mx = -1e30f;
+                for (float v : h) {
+                    if (std::isnan(v)) ++nan;
+                    else if (std::isinf(v)) ++inf;
+                    else { mn = std::min(mn, v); mx = std::max(mx, v); }
+                }
+                std::fprintf(stderr, "DBG mtp sample #%d nan=%d inf=%d min=%g max=%g\n", cnt, nan, inf, mn, mx);
+            }
         }
         if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dvocab_ != nullptr;

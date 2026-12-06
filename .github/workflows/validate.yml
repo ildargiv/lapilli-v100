@@ -1,0 +1,28 @@
+name: validate results
+
+on:
+  push:
+    paths:
+      - 'results/**'
+      - 'tools/**'
+      - '.github/workflows/validate.yml'
+  pull_request:
+    paths:
+      - 'results/**'
+      - 'tools/**'
+      - '.github/workflows/validate.yml'
+
+jobs:
+  results:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile tools
+        run: python -m py_compile tools/ab_bench.py tools/ab_run4.py tools/summarize.py tools/quality_smoke.py tools/validate_results.py
+      - name: Validate raw runs
+        run: python tools/validate_results.py results/v100-16gb-linux
+      - name: Summarize raw runs
+        run: python tools/summarize.py results/v100-16gb-linux

@@ -74,7 +74,7 @@ constexpr int WLD = 80;                 // bytes per decoded weight row of a sta
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
 constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+constexpr int GU_ROWS_K = 2048, D_ROWS_K = 512;   // K of gate/up (n_embd) and of down (n_ff)
 
 // the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
@@ -344,7 +344,7 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
     constexpr int TR = tile_rows(WW), WR = weight_rows(WW);
     constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
     constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / WR;          // weight-row blocks per tile
+    constexpr int NFB = (GU ? 1024 : 2048) / WR;          // weight-row blocks per tile
     constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H)
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT) || (MIX && per16(WU));
@@ -589,7 +589,7 @@ template <bool GU> struct V2 {
     // of a decode load fall in distinct banks)
     static constexpr int SLOT = 112;
     static constexpr int NP = SLOT / 16;
-    static constexpr int NFB = (GU ? 1280 : 2560) / V2_WR;  // items per routed-row pair of tiles
+    static constexpr int NFB = (GU ? 1024 : 2048) / V2_WR;  // items per routed-row pair of tiles
     static constexpr int ACT_LD = K / 64 * AB;              // bytes per activation row (a token, or a row of H)
     static constexpr int OFF_RAW = 2 * V2_ACT;
     static constexpr int RAWBUF = V2_WR * SLOT;

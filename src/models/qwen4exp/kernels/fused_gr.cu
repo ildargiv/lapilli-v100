@@ -21,10 +21,10 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
+constexpr int N = 2048;         // n_embd
 constexpr int HC = 4;           // streams
 constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int LR = 256;         // hc_lr
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
@@ -331,7 +331,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Without cp.async
 //    support the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = 1280;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = 1024;                          // staged tile: half a stream = 128 chunks of 8, 4 per lane
 constexpr int HQ = H_TILE / 8 / 32;
 constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
@@ -597,11 +597,11 @@ int down_chunk(bool staged, int* tile_out) {
             // whose opt-in is below that (or that reports none) slices the tokens; the down kernel's outputs (lo,
             // inject_out) are strictly per-token, so the chunk boundaries are safe, and the up kernel below still sees
             // every token of the batch in one launch.
-            const int tv = 2560;
+            const int tv = N;
             tile[dev] = tv;
             int want = (int) (kFusedGrMaxT * tv * sizeof(float));
             if (optin > 0 && want > optin) want = optin;
-            gr_opt_in(gr_down_multi_kernel<2560>, want, optin);
+            gr_opt_in(gr_down_multi_kernel<N>, want, optin);
             int want_staged = (int) (2 * kFusedGrMaxT * H_TILE * sizeof(float));
             if (optin > 0 && want_staged > optin) want_staged = optin;
             gr_opt_in(gr_down_staged_kernel<>, want_staged, optin);
@@ -625,7 +625,7 @@ int down_chunk(bool staged, int* tile_out) {
             attr[dev].store(true, std::memory_order_release);
         }
     }
-    *tile_out = tile[dev] ? tile[dev] : 2560;
+    *tile_out = tile[dev] ? tile[dev] : N;
     return staged ? chunk_staged[dev] : chunk[dev];
 }
 
@@ -637,7 +637,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     else launch_pdl(gr_norm_multi_kernel, dim3((unsigned) n_tok), dim3(THREADS), 0, st, m);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     const bool staged = variant >= kHcStaged;
-    int tv = 2560;
+    int tv = N;
     const int chunk_tok = down_chunk(staged, &tv);
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
     for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
@@ -655,7 +655,7 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
         if (staged) {
             launch_staged<kFusedGrMaxT>(3, c, dg, smem, st);   // three weight tiles in flight per warp
         } else {
-            launch_pdl(gr_down_multi_kernel<2560>, dg, db, smem, st, c);
+            launch_pdl(gr_down_multi_kernel<N>, dg, db, smem, st, c);
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);

@@ -24,7 +24,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head
+constexpr int G = 8;            // query heads per KV head
 constexpr int CHUNK = 64;        // cells per block (the reference's chunk: the partial sums depend on it)
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -299,8 +299,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         }
         const float4 w0 = *reinterpret_cast<const float4*>(&sm.spt[c][0]);
         const float4 w1 = *reinterpret_cast<const float4*>(&sm.spt[c][4]);
-        const float4 w2 = *reinterpret_cast<const float4*>(&sm.spt[c][8]);
-        const float w[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+        const float w[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
 #pragma unroll
         for (int i = 0; i < G; ++i) {
             acc[i][0] = fmaf(w[i], v0, acc[i][0]);

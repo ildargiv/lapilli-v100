@@ -26,6 +26,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
     route(m.logits, m.ids, m.w, T, m.g->n_expert, m.cs);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
+    if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
@@ -74,7 +75,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     std::fill(m.cnt.begin(), m.cnt.end(), 0);
     for (int64_t i = 0; i < T * K; ++i) {
         const int32_t e = ids_h[(size_t) i];
-        if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+        if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range (id " + std::to_string(e) + " at " + std::to_string(i) + " of " + std::to_string(T * K) + ", n_expert " + std::to_string(m.g->n_expert) + ", layer " + std::to_string(l) + ")"; return false; }
         ++m.cnt[(size_t) e];
     }
     // multi-GPU: the rows of the experts the peer computes go last, as one block [rows_local, T*K)

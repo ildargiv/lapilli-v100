@@ -5,10 +5,10 @@
 
 namespace basalt::kernels::cpu {
 
-inline constexpr int K = 10;        // experts the router picks per token
-inline constexpr int H = 2560;      // n_embd
-inline constexpr int FF = 640;      // expert intermediate width
-inline constexpr int NE = 512;      // routed experts per layer
+inline constexpr int K = 8;         // experts the router picks per token (Qwen4-35B-A3B)
+inline constexpr int H = 2048;      // n_embd (Qwen4-35B-A3B)
+inline constexpr int FF = 512;      // expert intermediate width (Qwen4-35B-A3B)
+inline constexpr int NE = 256;      // routed experts per layer (Qwen4-35B-A3B)
 inline constexpr int ROW_GU = H * 2 / 8;         // 640 B of codes per gate/up row
 inline constexpr int ROW_D = FF * 2 / 8;         // 160 B of codes per down row
 inline constexpr int SC_GU = H / QK;             // 40 weight blocks per gate/up row

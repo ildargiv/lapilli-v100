@@ -44,13 +44,13 @@ bool Prefill::Run::Chunk::ple_land() {
     if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs) !=
             cudaSuccess ||
         cudaEventRecord(m.ple_copied[ple_buf], m.cs) != cudaSuccess) {
-        err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+        err = std::string("prefill: the PLE rows' upload failed (A, c0=") + std::to_string(c0) + " T=" + std::to_string(T) + " buf=" + std::to_string(ple_buf) + "): " + cudaGetErrorString(cudaGetLastError());
         return false;
     }
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
         if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
-            err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+            err = std::string("prefill: the PLE rows' upload failed (B, c0=") + std::to_string(c0) + " T=" + std::to_string(T) + " buf=" + std::to_string(ple_buf) + "): " + cudaGetErrorString(cudaGetLastError());
             return false;
         }
         ple_next = std::async(std::launch::async, [&run = run, c1 = c0 + T, b = ple_buf ^ 1] {

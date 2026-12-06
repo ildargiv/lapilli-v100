@@ -21,12 +21,12 @@ inline std::string validate_meta(const GgufFile& g) {
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this adapter requires 'qwen4exp'";
     const core::ModelGeometry def;
     const Req reqs[] = {
-        {"qwen4exp.block_count", (uint64_t) def.n_layers},
-        {"qwen4exp.embedding_length", (uint64_t) def.n_embd},
+        {"qwen4exp.block_count", 0},
+        {"qwen4exp.embedding_length", 0},
         {"qwen4exp.expert_count", 0},
         {"qwen4exp.expert_used_count", 0},
-        {"qwen4exp.attention.head_count", (uint64_t) def.n_head},
-        {"qwen4exp.attention.head_count_kv", (uint64_t) def.n_head_kv},
+        {"qwen4exp.attention.head_count", 0},
+        {"qwen4exp.attention.head_count_kv", 0},
     };
     for (const auto& r : reqs) {
         const MetaValue* v = g.get(r.key);
@@ -47,6 +47,9 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert_used = 10;
     d.n_ff_exp = def.n_ff;
     d.n_vocab = 248320;
+    if (const MetaValue* v = g.get("qwen4exp.block_count")) d.n_layers = (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.embedding_length")) d.n_embd = (int64_t) v->u;
+    if (const MetaValue* v = g.get("qwen4exp.expert_feed_forward_length")) d.n_ff_exp = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.expert_count")) d.n_expert = (int64_t) v->u;
     if (const MetaValue* v = g.get("qwen4exp.expert_used_count")) d.n_expert_used = (int64_t) v->u;
     return d;
