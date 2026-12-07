@@ -24,6 +24,37 @@ ninja -C build70 basalt basalt-bench
 - MTP router uses the generic top-k for 256 experts / 8 picks, and the MTP expert blob
   offsets use the model's expert width.
 
+### The batched prompt path (every prompt longer than 64 tokens)
+
+`short_read` (64 tokens) decides between the decode windows and the batched prefill. The
+batched path was still compiled for the older 24-head / 48-value-head model (n_embd 2560),
+so any prompt over 64 tokens degenerated into `!!!!`. The pieces fixed:
+
+- **QSA staging**: `split_q` / `gate_attn` took 24 heads and `24*512` strides; they now take
+  `n_head` and the model's own `head_dim`, and the prefill layout sizes `Qf` / `q` / `attn`
+  from the same values (`n_head * head_dim`), not the old `12288` / `6144`.
+- **GDN prompt kernels**: `HV` 48 -> 32 value heads, conv channels `C` 10240 -> 8192
+  (2 * 16 * 128 + 32 * 128).
+- **Fused native experts**: `Dm` rows are `n_embd` (2048) wide (was 2560), down `K` is
+  `n_ff` (640) and gate/up rows are `2*n_ff` (1280).
+- **`moe_combine`**: it walked 10 picks while the router gives `K=8` for this pack; it now
+  takes `k` explicitly. Before, it read past `w` / `slot` and indexed `Dm` with garbage - the
+  illegal memory access that `CUDA_LAUNCH_BLOCKING=1` named.
+
+Result: a 32K prompt reads at 2536 tok/s and the 32K wall is gone (see below). Prompt lengths
+103 -> 4281 tokens all answer correctly, and a needle buried in 65K..520K tokens is found.
+
+### Image and video input
+
+- The vision projector is packed into the file as the `vision/mmproj` section
+  (`append_section` on the finished pack - no reconversion). The CUDA encoder reads BF16
+  weights, so use `mmproj-BF16.gguf`; the F16 projector is rejected with
+  `tensor mm.2.weight has an unexpected type or size`.
+- Serve with `--vision dynamic`: the encoder borrows expert-cache slots per image, no standing
+  VRAM. It works on the 16 GB card at the full 327680-token context.
+- Video goes through FFmpeg (sample at 2 fps, `--video-max-tokens` bounds the frame budget).
+  Verified with a 4 s red->blue clip: the model reported the colour change with its timings.
+
 ## Measured (V100-SXM2-16GB, engine timings, `basalt-bench`)
 
 | test | spec 0 | spec 2 (MTP) |
@@ -33,14 +64,28 @@ ninja -C build70 basalt basalt-bench
 | tg prose | 82 | 106-111 (accept 70-77%) |
 | pp 4096 | 2652 | 2745 |
 
-Model pack: `Qwen4-35B-A3B-UD-IQ4_XS.basalt` (30.94 GiB), published at
+Long context (needle, n=1 per size, int8 KV, 16 GB card):
+
+| context | prefill tok/s | decode tok/s (spec 0) | decode tok/s (MTP) |
+| --- | ---: | ---: | ---: |
+| 65K | 2408 | 53.6 | 72.1 |
+| 128K | 2157 | 50.0 | 59.4 |
+| 260K | 1719 | 42.7 | - |
+| 320K | 1346 | 40.7 | - |
+| 520K | 995 | 35.2 | - |
+
+Model packs: `Qwen4-35B-A3B-UD-IQ4_XS.basalt` (30.94 GiB) and
+`Qwen4-35B-A3B-UD-IQ4_XS-MTP.basalt` (30.69 GiB), published at
 <https://huggingface.co/ildargiv/Qwen4-35B-A3B-Basalt-v100-sm70>.
 
 ## Known limits
 
-- 16K prompt prefill needs `--prefill 4096` on the 16GB card; a 32K prompt does not fit 16GB.
 - The MTP drafter is one nextn layer: one drafted token per round.
-- The same build runs on the 32GB V100 with a larger expert cache; only the config differs.
+- Beyond 32K the KV cache comes out of the expert cache, so decode slows down with context
+  (35 tok/s at 520K vs 75 at 32K).
+- The same build runs on the 32GB V100 with a larger expert cache; only the config differs
+  (not yet measured - the host was offline).
+- Power, clocks and temperature are not measured: NVML is unavailable on the host.
 
 Flight logs: <https://github.com/ildargiv/ai-flight-log-v100-16gb> and
 <https://github.com/ildargiv/ai-flight-log-v100>.

@@ -11,14 +11,15 @@ monitor of the GPUs. Basalt's own dashboard moves to `/dashboard`. The server ke
 
 ## Qwen4-35B-A3B on V100 (branch `qwen4-sm70`)
 
-The `qwen4-sm70` branch runs **Qwen4-35B-A3B** (MoE, 41 blocks, 256 experts, hidden 2048) on **Tesla V100** GPUs (Volta, `sm_70`), on **16 GB and 32 GB** cards, with the **MTP** speculative drafter. Measured on a V100-SXM2-16GB with the `UD-IQ4_XS` pack (30.94 GiB):
+The `qwen4-sm70` branch runs **Qwen4-35B-A3B** (MoE, 41 blocks, 256 experts, hidden 2048) on **Tesla V100** GPUs (Volta, `sm_70`), on **16 GB and 32 GB** cards, with the **MTP** speculative drafter and **image/video input**. Measured on a V100-SXM2-16GB with the `UD-IQ4_XS` pack (30.94 GiB):
 
 | V100-SXM2-16GB | spec 0 | spec 2 (MTP) |
 | --- | ---: | ---: |
 | decode conv / struct / prose | 78 / 81 / 82 tok/s | **107-110 / 122-123 / 106-111 tok/s** |
 | prefill 4096 | 2652 tok/s | 2745 tok/s |
+| decode at 128K / 520K context | 50 / 35 tok/s | 59 at 128K |
 
-- Ready model pack: [ildargiv/Qwen4-35B-A3B-Basalt-v100-sm70](https://huggingface.co/ildargiv/Qwen4-35B-A3B-Basalt-v100-sm70) on Hugging Face.
+- Ready model packs: [ildargiv/Qwen4-35B-A3B-Basalt-v100-sm70](https://huggingface.co/ildargiv/Qwen4-35B-A3B-Basalt-v100-sm70) on Hugging Face (base and MTP).
 - Build and patch notes: [docs/qwen4-v100-sm70.md](docs/qwen4-v100-sm70.md).
 - The same build runs on the 32 GB V100; only the launch flags differ (the expert cache grows).
 
