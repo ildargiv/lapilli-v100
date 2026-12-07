@@ -64,6 +64,15 @@ Result: a 32K prompt reads at 2536 tok/s and the 32K wall is gone (see below). P
 | tg prose | 82 | 106-111 (accept 70-77%) |
 | pp 4096 | 2652 | 2745 |
 
+With the updated MTP layer (official checkpoint, Dec 7) a longer window pays off - n=4 on the same card:
+
+| draft window | conv | struct | prose | accept % (c/s/p) |
+| --- | ---: | ---: | ---: | --- |
+| spec 4 | 118 ± 4 | 175 ± 0 | 106 ± 3 | 70.9 / 99.6 / 61.7 |
+| spec 5 | 112 ± 4 | 179 ± 6 | 102 ± 3 | 67.3 / 99.1 / 60.2 |
+
+At 65K the needle prompt accepts 24 of 24 drafts (was 20 of 23) and decodes at 78.5 tok/s (was 72.1).
+
 Long context (needle, n=1 per size, int8 KV, 16 GB card):
 
 | context | prefill tok/s | decode tok/s (spec 0) | decode tok/s (MTP) |
